@@ -36,6 +36,12 @@ class Settings(BaseSettings):
     generate_timeout_seconds: float = Field(
         default=120.0, alias="GENERATE_TIMEOUT_SECONDS"
     )
+    # Ceiling for an async (submit / poll) generate job. Nothing holds a
+    # connection open while it runs, so it can be long enough for a cold big
+    # model: a 20 GB load plus a reasoning model thinking.
+    generate_async_timeout_seconds: float = Field(
+        default=900.0, alias="GENERATE_ASYNC_TIMEOUT_SECONDS"
+    )
 
     # GitHub integration
     github_token: str = Field(default="", alias="GITHUB_TOKEN")

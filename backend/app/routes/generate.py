@@ -7,17 +7,28 @@ it authenticates with a dedicated API key (header `X-API-Key` or
 `Authorization: Bearer <key>`), so it can be called from servers that have no
 browser session (e.g. seedbook's Express backend generating sales follow-ups).
 
+Two shapes (see DRYDOCK-API.md):
+  - blocking: the response carries the text. Simple, but the request is held
+    open until the worker answers, so any proxy's read timeout (nginx: 60s)
+    can cut it off while the worker carries on.
+  - `"async": true`: 202 with a job id at once; poll
+    `GET /api/v1/generate/{job_id}` until `status` is `done` or `error`. The
+    way to call the big (Thoughtful) model, which can take minutes cold.
+
 See DRYDOCK-API.md in the repo root for the full contract.
 """
 from __future__ import annotations
 
+import uuid
+
 from fastapi import APIRouter, Header, HTTPException
-from pydantic import BaseModel, Field
+from fastapi.responses import JSONResponse
+from pydantic import BaseModel, ConfigDict, Field
 
 from app.api_auth import require_api_key
 from app.config import get_settings
 from app.orchestrator import pilot
-from app.orchestrator.generate import GenerateError, run_generate
+from app.orchestrator.generate import GenerateError, get_generate_job, run_generate, submit_generate
 
 router = APIRouter(prefix="/api/v1", tags=["generate"])
 
@@ -26,6 +37,8 @@ class GenerateRequest(BaseModel):
     """Either supply `messages` (full OpenAI-style chat array) or the
     convenience pair `prompt` (+ optional `system`). If both are given,
     `messages` wins."""
+
+    model_config = ConfigDict(populate_by_name=True)
 
     prompt: str | None = Field(
         default=None,
@@ -59,8 +72,19 @@ class GenerateRequest(BaseModel):
     )
     timeout: float | None = Field(
         default=None,
-        description="Per-request timeout in seconds. Capped by the server default.",
+        description=(
+            "Per-request timeout in seconds. Capped by GENERATE_TIMEOUT_SECONDS "
+            "(blocking) or GENERATE_ASYNC_TIMEOUT_SECONDS (async)."
+        ),
         gt=0,
+    )
+    run_async: bool = Field(
+        default=False,
+        alias="async",
+        description=(
+            "Return 202 with a job id immediately instead of holding the "
+            "request open; poll GET /api/v1/generate/{job_id}."
+        ),
     )
 
     def to_messages(self) -> list[dict[str, str]]:
@@ -120,7 +144,7 @@ async def generate(
         raise HTTPException(422, "Provide a non-empty `prompt` or `messages`.")
 
     settings = get_settings()
-    cap = settings.generate_timeout_seconds
+    cap = settings.generate_async_timeout_seconds if body.run_async else settings.generate_timeout_seconds
     timeout = min(body.timeout, cap) if body.timeout else cap
 
     pool, model, mode = body.pool, body.model, None
@@ -132,9 +156,37 @@ async def generate(
         pool = pool or config.pool
         model = model or config.model
 
+    if body.run_async:
+        # Only "couldn't dispatch at all" fails here (503 no worker, 502 send
+        # failed); everything after is reported on the job.
+        try:
+            job = await submit_generate(messages, pool=pool, model=model, mode=mode, timeout=timeout)
+        except GenerateError as exc:
+            raise HTTPException(exc.status, str(exc)) from exc
+        return JSONResponse(
+            status_code=202,
+            content={**job.to_dict(), "poll_url": f"/api/v1/generate/{job.id}"},
+        )
+
     try:
         result = await run_generate(messages, pool=pool, model=model, timeout=timeout)
     except GenerateError as exc:
         raise HTTPException(exc.status, str(exc)) from exc
 
     return GenerateResponse(**result, mode=mode)
+
+
+@router.get("/generate/{job_id}")
+async def generate_job(
+    job_id: uuid.UUID,
+    x_api_key: str | None = Header(default=None, alias="X-API-Key"),
+    authorization: str | None = Header(default=None),
+) -> dict:
+    """Status of an async generate job: `running`, `done` (with `content`) or
+    `error` (with `error` and `error_status`). 404 once it's expired, or if
+    the orchestrator restarted since it was submitted -- resubmit."""
+    _require_api_key(x_api_key, authorization)
+    job = get_generate_job(job_id)
+    if job is None:
+        raise HTTPException(404, "No such generate job (it expired, or dry-dock restarted) — submit it again.")
+    return job.to_dict()

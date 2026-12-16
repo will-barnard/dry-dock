@@ -456,9 +456,17 @@ class Worker:
             log.info("worker.workbench_done", job=str(req.job_id), kind=req.kind)
         except Exception as exc:
             log.exception("worker.workbench_failed")
-            await self.send(WorkbenchResultMsg(
-                job_id=req.job_id, kind=req.kind, success=False, content="", error=str(exc),
-            ).model_dump(mode="json"))
+            # If the failure WAS the socket dropping (the orchestrator
+            # restarted mid-job), reporting it fails the same way. The
+            # orchestrator has already failed this job on disconnect, so
+            # there's no one to tell -- log it rather than leave an
+            # unretrieved task exception.
+            try:
+                await self.send(WorkbenchResultMsg(
+                    job_id=req.job_id, kind=req.kind, success=False, content="", error=str(exc),
+                ).model_dump(mode="json"))
+            except Exception:
+                log.warning("worker.workbench_result_undeliverable", job=str(req.job_id), kind=req.kind)
 
     # ── Darkroom ───────────────────────────────────────────────────
 

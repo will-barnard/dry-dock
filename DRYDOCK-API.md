@@ -78,7 +78,8 @@ Run one inference and return the text.
 | `pool`     | string                       | no       | Pin a worker pool (`researcher`, `planner`, `docs`, `coder`, `reviewer`, `tester`, `refactorer`). Omit to auto-select (tries `researcher` first, then falls back). |
 | `model`    | string                       | no       | Pin an Ollama model tag (e.g. `qwen2.5-coder:32b`). Omit to use the worker's default. |
 | `mode`     | `"light"` \| `"deep"`        | no       | Use a Pilot mode's pool + model (`deep` = Thoughtful, the big model), read from the Pilot settings page at call time. An explicit `pool`/`model` still wins. No tools — still one plain chat call. Echoed back as `mode`; an older server omits it, so check before trusting the answer came from the big model. |
-| `timeout`  | number (seconds)             | no       | Per-request timeout. Capped by the server's `GENERATE_TIMEOUT_SECONDS` (default 120). |
+| `timeout`  | number (seconds)             | no       | Per-request timeout. Capped by the server's `GENERATE_TIMEOUT_SECONDS` (default 120), or `GENERATE_ASYNC_TIMEOUT_SECONDS` (default 900) with `async`. |
+| `async`    | boolean                      | no       | Return `202` with a job id at once instead of holding the request open; poll `GET /api/v1/generate/{job_id}`. See below. |
 
 \* At least one of `prompt` / `messages` must be non-empty.
 
@@ -104,6 +105,38 @@ Run one inference and return the text.
 | `503`  | API disabled (no server key) **or** no worker online in the requested pool. |
 | `504`  | Worker didn't finish before the timeout. |
 | `502`  | Worker reported an error, or the send failed. |
+
+
+### Async: `"async": true` + `GET /api/v1/generate/{job_id}`
+
+A blocking call holds the HTTP request open until the worker answers, and
+every proxy on the way has its own read timeout (nginx's default is **60s**).
+A cold big model — a ~20 GB load, then a reasoning model like `qwen3` thinking
+— takes longer than that, so the caller is cut off while the worker carries
+on. Anything slow, and anything using `"mode": "deep"`, should submit and poll
+instead — the same shape as the image API.
+
+```bash
+curl -s https://drydock.your-domain.com/api/v1/generate \
+  -H "X-API-Key: $DRYDOCK_API_KEY" -H "Content-Type: application/json" \
+  -d '{"prompt": "...", "mode": "deep", "async": true}'
+# 202 → {"job_id": "…", "status": "running", "poll_url": "/api/v1/generate/…",
+#        "worker": "macbook-coder-1", "pool": "coder", "model": "qwen3:32b", "mode": "deep", ...}
+
+curl -s https://drydock.your-domain.com/api/v1/generate/<job_id> -H "X-API-Key: $DRYDOCK_API_KEY"
+# → {"status": "running" | "done" | "error", "content": "…" (done), "error": "…",
+#    "error_status": 504 | 503 | 502 (error), "elapsed_ms": …, ...}
+```
+
+- The submit only fails outright when the job can't be dispatched: `503` (no
+  worker online in the pool) or `502` (send failed). Everything after that is
+  on the job: branch on `status`, not the HTTP code.
+- `error_status` is what the blocking call would have returned: `504` timed
+  out (`GENERATE_ASYNC_TIMEOUT_SECONDS`), `503` the worker disconnected, `502`
+  the worker reported an error.
+- Jobs live in memory and are kept 30 minutes after they finish. `404` means
+  it expired or dry-dock restarted since — submit again.
+- Poll every few seconds; a poll is cheap and never touches a worker.
 
 ---
 
@@ -185,7 +218,8 @@ Set these on the orchestrator (Beachhead → Environment, no Target Service):
 | Var                        | Default | Purpose |
 |----------------------------|---------|---------|
 | `DRYDOCK_API_KEY`          | *(empty)* | Key callers must present. Empty = API disabled. |
-| `GENERATE_TIMEOUT_SECONDS` | `120`   | Hard ceiling per generate call. |
+| `GENERATE_TIMEOUT_SECONDS` | `120`   | Hard ceiling per blocking generate call. |
+| `GENERATE_ASYNC_TIMEOUT_SECONDS` | `900` | Hard ceiling per async (submit / poll) generate job. |
 
 ## How it works (for maintainers)
 

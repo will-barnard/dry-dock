@@ -36,6 +36,8 @@ from app.orchestrator.lifecycle import (
     rerun_task as do_rerun_task,
 )
 from app.orchestrator.planner import materialize_plan
+from app.orchestrator import publish as publish_service
+from app.orchestrator.workspace import MergeConflict
 from app.orchestrator.pools import pool_for_kind
 from app.orchestrator.registry import registry
 from app.util.github import normalize_owner_repo, parse_github_ref
@@ -335,6 +337,7 @@ async def create_task_form(
 async def task_detail(
     request: Request,
     task_id: uuid.UUID,
+    error: str | None = None,
     user: User = Depends(get_current_user),
     session: AsyncSession = Depends(get_session),
 ) -> HTMLResponse:
@@ -367,6 +370,7 @@ async def task_detail(
             "artifacts": artifacts,
             "approvals": approvals,
             "events": events,
+            "error": error,
         },
     )
 
@@ -492,14 +496,27 @@ async def decide_approval_form(
     gate.decided_at = datetime.now(timezone.utc)
     gate.decided_by = "user"
 
+    new_version: int | None = None
     if gate.kind == ApprovalGateKind.PLAN and approve:
         await materialize_plan(session, task)
         task.status = TaskStatus.SUCCEEDED
     elif gate.kind == ApprovalGateKind.MERGE and approve:
+        project = await session.get(Project, task.project_id)
+        if project is not None and project.is_workspace:
+            # No PR in a workspace project: approval merges into main and
+            # cuts v<n>. A conflict leaves the gate pending.
+            try:
+                new_version = await publish_service.approve_workspace_merge(session, project, task)
+            except (MergeConflict, RuntimeError) as exc:
+                await session.rollback()
+                from urllib.parse import quote
+                return RedirectResponse(f"/tasks/{task.id}?error={quote(str(exc))}", status_code=303)
         task.status = TaskStatus.SUCCEEDED
     else:
         task.status = TaskStatus.REJECTED
 
     await session.commit()
+    if new_version is not None:
+        publish_service.spawn(publish_service.publish_version(task.project_id, new_version))
     dispatcher.poke()
     return RedirectResponse(f"/tasks/{task.id}", status_code=303)

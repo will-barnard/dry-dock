@@ -16,6 +16,7 @@ from pydantic import BaseModel, Field
 
 from app.api_auth import require_api_key
 from app.config import get_settings
+from app.orchestrator import pilot
 from app.orchestrator.generate import GenerateError, run_generate
 
 router = APIRouter(prefix="/api/v1", tags=["generate"])
@@ -46,6 +47,16 @@ class GenerateRequest(BaseModel):
         default=None,
         description="Pin an Ollama model tag. Omit to use the worker's default.",
     )
+    mode: str | None = Field(
+        default=None,
+        description=(
+            "Pilot mode: 'light' (Lightweight) or 'deep' (Thoughtful). Resolves "
+            "pool + model from the Pilot settings page at call time, so changing "
+            "Thoughtful's model there moves every caller with it. An explicit "
+            "`pool` / `model` still wins. Tools are never used here: generate is "
+            "one plain chat call whatever the mode."
+        ),
+    )
     timeout: float | None = Field(
         default=None,
         description="Per-request timeout in seconds. Capped by the server default.",
@@ -68,6 +79,16 @@ class GenerateResponse(BaseModel):
     worker: str
     pool: str
     elapsed_ms: int
+    # Echoed so a caller can tell a server that honoured `mode` from an older
+    # one that silently ignored the field (and auto-picked the lightest pool).
+    mode: str | None = None
+
+
+# Accept the labels the Pilot UI shows as well as the stored keys.
+_MODE_ALIASES = {
+    "light": pilot.LIGHT, "lightweight": pilot.LIGHT,
+    "deep": pilot.DEEP, "thoughtful": pilot.DEEP,
+}
 
 
 def _require_api_key(x_api_key: str | None, authorization: str | None) -> None:
@@ -102,11 +123,18 @@ async def generate(
     cap = settings.generate_timeout_seconds
     timeout = min(body.timeout, cap) if body.timeout else cap
 
+    pool, model, mode = body.pool, body.model, None
+    if body.mode:
+        mode = _MODE_ALIASES.get(body.mode.strip().lower())
+        if mode is None:
+            raise HTTPException(422, f"Unknown mode {body.mode!r} — use 'light' or 'deep'.")
+        config = await pilot.get_mode_config(mode)
+        pool = pool or config.pool
+        model = model or config.model
+
     try:
-        result = await run_generate(
-            messages, pool=body.pool, model=body.model, timeout=timeout
-        )
+        result = await run_generate(messages, pool=pool, model=model, timeout=timeout)
     except GenerateError as exc:
         raise HTTPException(exc.status, str(exc)) from exc
 
-    return GenerateResponse(**result)
+    return GenerateResponse(**result, mode=mode)

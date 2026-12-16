@@ -262,6 +262,53 @@ async def ensure_clone(project: Project) -> Path:
     return target
 
 
+class ProtectedPathError(RuntimeError):
+    """A patch touched a path listed in Project.protected_paths. Raised before
+    anything is committed; the message is written for the retry prompt."""
+
+
+def _patch_paths(cleaned: str) -> set[str]:
+    paths: set[str] = set()
+    for line in cleaned.splitlines():
+        if line.startswith("diff --git "):
+            for part in line.split(" ")[2:]:
+                if part.startswith(("a/", "b/")):
+                    paths.add(part[2:])
+        elif line.startswith(("--- a/", "+++ b/")):
+            paths.add(line[6:].strip())
+        elif line.startswith(("rename from ", "rename to ")):
+            paths.add(line.split(" ", 2)[2].strip())
+    return paths
+
+
+def check_protected_paths(project: Project, cleaned: str) -> None:
+    prefixes = [p.strip().lstrip("/") for p in (project.protected_paths or []) if p and p.strip()]
+    if not prefixes:
+        return
+    hits = sorted(
+        path for path in _patch_paths(cleaned)
+        if any(path == pre.rstrip("/") or path.startswith(pre if pre.endswith("/") else pre + "/") for pre in prefixes)
+    )
+    if hits:
+        raise ProtectedPathError(
+            "the patch modifies protected path(s): " + ", ".join(hits)
+            + f". This project does not allow changes under {', '.join(prefixes)}"
+            " (see AGENTS.md) — make the change somewhere else, e.g. under site/."
+        )
+
+
+def ensure_local_repo(project: Project) -> Path:
+    """A workspace project's repo. There is no remote to re-clone from, so a
+    missing directory is a real loss — say so instead of inventing an empty repo."""
+    target = _repo_dir(project)
+    if not (target / ".git").exists():
+        raise RuntimeError(
+            f"workspace repo for {project.slug} is missing from {target}; restore it "
+            "from brew-bucket (artifacts/dry-dock/<slug>/repo.bundle or backups/dry-dock/repos/)"
+        )
+    return target
+
+
 async def apply_patch_and_push(
     project: Project, task: Task, patch: str
 ) -> tuple[str, bool]:
@@ -290,7 +337,8 @@ async def apply_patch_and_push(
 async def _apply_patch_and_push_locked(
     project: Project, task: Task, patch: str
 ) -> tuple[str, bool]:
-    repo = await ensure_clone(project)
+    workspace = project.is_workspace
+    repo = ensure_local_repo(project) if workspace else await ensure_clone(project)
 
     if project.direct_push:
         target_branch = project.default_branch
@@ -305,13 +353,23 @@ async def _apply_patch_and_push_locked(
         base = project.default_branch
         is_new_branch = True
 
-    # Fetch and check out the working branch.
-    await _run(["git", "fetch", "origin", base], cwd=repo)
-    await _run(["git", "checkout", "-B", target_branch, f"origin/{base}"], cwd=repo)
+    if workspace:
+        # No remote: the local branches are the truth. Discard anything a
+        # previous failed apply left in the working tree, then branch locally.
+        await _run(["git", "reset", "--hard", "-q"], cwd=repo)
+        await _run(["git", "clean", "-fdq"], cwd=repo)
+        code, _, err = await _run(["git", "checkout", "-q", "-B", target_branch, base], cwd=repo)
+        if code != 0:
+            raise RuntimeError(f"git checkout {base} failed: {err.strip()}")
+    else:
+        # Fetch and check out the working branch.
+        await _run(["git", "fetch", "origin", base], cwd=repo)
+        await _run(["git", "checkout", "-B", target_branch, f"origin/{base}"], cwd=repo)
 
     # Pre-clean: if the patch wants to create a file that's already tracked,
     # remove it from the index first so git apply sees a genuine new-file slot.
     cleaned = _clean_patch(patch, repo=repo)
+    check_protected_paths(project, cleaned)
     cleaned_lines = cleaned.splitlines(keepends=True)
     for sec in _split_into_sections(cleaned_lines):
         if not any(l.startswith("new file") for l in sec):
@@ -350,6 +408,10 @@ async def _apply_patch_and_push_locked(
          "commit", "-m", f"agent: {task.title}\n\nTask {task.id}"],
         cwd=repo,
     )
+    if workspace:
+        # Nothing to push: the branch is published to brew-bucket as a
+        # candidate once it validates (orchestrator/publish.py).
+        return target_branch, is_new_branch
     # --force-with-lease is safe even for the chained-branch case because we
     # just fetched and checked out origin's tip; if a sibling task pushed
     # between the fetch and our push, the lease will reject and we'll fail

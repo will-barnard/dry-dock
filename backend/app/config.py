@@ -51,6 +51,20 @@ class Settings(BaseSettings):
     # Filesystem
     repo_cache_dir: str = Field(default="/var/lib/drydock/repos", alias="REPO_CACHE_DIR")
 
+    # ── brew-bucket (workspace projects) ───────────────────────────
+    # Where site-press builds are read from and where workspace candidates and
+    # versions are published. Blank disables both: workspace projects still
+    # work, but nothing is published and imports are upload/starter only.
+    # The key needs read + write on the two buckets below.
+    brew_bucket_url: str = Field(default="", alias="BREW_BUCKET_URL")
+    brew_bucket_key: str = Field(default="", alias="BREW_BUCKET_KEY")
+    # Kept forever: site-press builds, approved versions, repo bundles.
+    brew_bucket_artifacts: str = Field(default="artifacts", alias="BREW_BUCKET_ARTIFACTS")
+    # Short retention (~30 days, a bucket setting): unapproved candidates.
+    brew_bucket_scratch: str = Field(default="scratch", alias="BREW_BUCKET_SCRATCH")
+    # Ceiling on an imported tarball, compressed and unpacked.
+    workspace_import_max_mb: int = Field(default=500, alias="WORKSPACE_IMPORT_MAX_MB")
+
     # Session cookie signing. Set this in Beachhead env to anything long and
     # random — if it ever changes, every existing browser session is invalidated.
     session_secret: str = Field(

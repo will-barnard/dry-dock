@@ -77,6 +77,7 @@ Run one inference and return the text.
 | `messages` | array of `{role, content}`   | one of\* | Full chat history. Overrides `prompt` if both are sent. |
 | `pool`     | string                       | no       | Pin a worker pool (`researcher`, `planner`, `docs`, `coder`, `reviewer`, `tester`, `refactorer`). Omit to auto-select (tries `researcher` first, then falls back). |
 | `model`    | string                       | no       | Pin an Ollama model tag (e.g. `qwen2.5-coder:32b`). Omit to use the worker's default. |
+| `mode`     | `"light"` \| `"deep"`        | no       | Use a Pilot mode's pool + model (`deep` = Thoughtful, the big model), read from the Pilot settings page at call time. An explicit `pool`/`model` still wins. No tools — still one plain chat call. Echoed back as `mode`; an older server omits it, so check before trusting the answer came from the big model. |
 | `timeout`  | number (seconds)             | no       | Per-request timeout. Capped by the server's `GENERATE_TIMEOUT_SECONDS` (default 120). |
 
 \* At least one of `prompt` / `messages` must be non-empty.
@@ -89,7 +90,8 @@ Run one inference and return the text.
   "model": "qwen2.5-coder:32b",
   "worker": "macbook-researcher-1",
   "pool": "researcher",
-  "elapsed_ms": 4213
+  "elapsed_ms": 4213,
+  "mode": null
 }
 ```
 

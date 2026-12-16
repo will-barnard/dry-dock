@@ -9,6 +9,7 @@ import structlog
 from fastapi import Depends, FastAPI, Request
 from fastapi.responses import RedirectResponse
 from sqlalchemy import text
+from sqlalchemy.exc import ProgrammingError
 from starlette.middleware.sessions import SessionMiddleware
 
 from app.auth import AuthRedirect, get_current_user
@@ -32,6 +33,7 @@ from app.routes import (
     tasks,
     workbench as workbench_routes,
     workers,
+    workspace as workspace_routes,
 )
 
 
@@ -83,6 +85,15 @@ _INLINE_MIGRATIONS: tuple[str, ...] = (
     "ALTER TABLE users ADD COLUMN IF NOT EXISTS is_temp BOOLEAN NOT NULL DEFAULT FALSE",
     "ALTER TABLE users ADD COLUMN IF NOT EXISTS temp_token VARCHAR(64)",
     "ALTER TABLE users ADD COLUMN IF NOT EXISTS token_expires_at TIMESTAMP WITH TIME ZONE",
+    # Workspace projects (docs/specs/workspace-projects.md): projects with no
+    # GitHub remote, published to brew-bucket instead.
+    "ALTER TABLE projects ADD COLUMN IF NOT EXISTS source VARCHAR(16) NOT NULL DEFAULT 'github'",
+    "ALTER TABLE projects ALTER COLUMN github_owner DROP NOT NULL",
+    "ALTER TABLE projects ALTER COLUMN github_repo DROP NOT NULL",
+    "ALTER TABLE projects ADD COLUMN IF NOT EXISTS origin JSON DEFAULT '{}'::json",
+    "ALTER TABLE projects ADD COLUMN IF NOT EXISTS protected_paths JSON DEFAULT '[]'::json",
+    "ALTER TABLE projects ADD COLUMN IF NOT EXISTS version INTEGER NOT NULL DEFAULT 0",
+    "ALTER TABLE projects ADD COLUMN IF NOT EXISTS releases JSON DEFAULT '[]'::json",
 )
 
 # ALTER TYPE … ADD VALUE cannot run inside a transaction block in PostgreSQL.
@@ -121,7 +132,13 @@ async def lifespan(app: FastAPI):
     async with engine.connect() as conn:
         await conn.execution_options(isolation_level="AUTOCOMMIT")
         for stmt in _ENUM_MIGRATIONS:
-            await conn.execute(text(stmt))
+            try:
+                await conn.execute(text(stmt))
+            except ProgrammingError as exc:
+                # A fresh database has no enum types yet — create_all below
+                # makes them with every value, so there's nothing to add.
+                if "does not exist" not in str(exc):
+                    raise
 
     # 2. Create tables (idempotent) and run regular column migrations inside a
     #    single transaction.
@@ -216,6 +233,10 @@ app.include_router(generate_routes.router)  # /api/v1/generate
 # blocking, because a sleeping GPU box has a 60-170s cold path. See IMAGE-API.md.
 app.include_router(image_routes.router)  # /api/v1/image
 
+# Workspace-project bundles for workers. Authenticated by WORKER_SHARED_SECRET
+# (X-Worker-Secret header) — the fleet's credential, like /ws/worker.
+app.include_router(workspace_routes.worker_router)  # /api/worker/projects/{id}/bundle
+
 
 # ── Authed endpoints ────────────────────────────────────────────────
 # `dependencies=[Depends(get_current_user)]` applies the auth gate to every
@@ -232,7 +253,9 @@ app.include_router(streams.router, dependencies=_auth)
 app.include_router(settings_routes.api_router, dependencies=_auth)
 app.include_router(remote_machines_routes.api_router, dependencies=_auth)
 
-# HTMX server-rendered views
+# HTMX server-rendered views. Workspace routes first: /projects/import/* must
+# win over dashboard's /projects/{project_id}/* patterns.
+app.include_router(workspace_routes.router, dependencies=_auth)
 app.include_router(dashboard.router, dependencies=_auth)
 app.include_router(settings_routes.router, dependencies=_auth)
 app.include_router(remote_machines_routes.router, dependencies=_auth)

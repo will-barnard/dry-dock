@@ -33,9 +33,12 @@ class ProjectOut(BaseModel):
     id: uuid.UUID
     slug: str
     name: str
-    github_owner: str
-    github_repo: str
+    source: str = "github"
+    github_owner: str | None
+    github_repo: str | None
     default_branch: str
+    version: int = 0
+    protected_paths: list[str] = Field(default_factory=list)
     auto_approve_plans: bool
     auto_approve_merges: bool
     direct_push: bool

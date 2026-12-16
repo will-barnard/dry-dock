@@ -36,13 +36,16 @@ _DEFAULT_PRIORITY = 100
 
 
 def _worker_compatible(
-    worker: LiveWorker, task: Task, required_model: str | None
+    worker: LiveWorker, task: Task, required_model: str | None,
+    required_capabilities: frozenset[str] = frozenset(),
 ) -> bool:
     """Does this worker *theoretically* satisfy the task's capability needs?
 
     Ignores busy state. Used to decide whether to wait for a busy primary
     or fall through to a backup tier.
     """
+    if required_capabilities and not required_capabilities.issubset(worker.capabilities or []):
+        return False
     if task.min_ram_gb and worker.ram_gb < task.min_ram_gb:
         return False
     if task.min_context and worker.max_context < task.min_context:
@@ -55,15 +58,18 @@ def _worker_compatible(
 
 
 def _worker_can_run(
-    worker: LiveWorker, task: Task, required_model: str | None
+    worker: LiveWorker, task: Task, required_model: str | None,
+    required_capabilities: frozenset[str] = frozenset(),
 ) -> bool:
     """Is this worker available to claim this task RIGHT NOW?"""
     if worker.current_task_id is not None:
         return False
-    return _worker_compatible(worker, task, required_model)
+    return _worker_compatible(worker, task, required_model, required_capabilities)
 
 
-async def select_worker_for_task(task: Task) -> LiveWorker | None:
+async def select_worker_for_task(
+    task: Task, required_capabilities: frozenset[str] = frozenset(),
+) -> LiveWorker | None:
     candidates = await registry.by_pool(task.required_pool)
     if not candidates:
         return None
@@ -86,11 +92,11 @@ async def select_worker_for_task(task: Task) -> LiveWorker | None:
     # rather than drop to a backup tier. That's the strict-failover rule.
     for tier_val in sorted(tiers.keys()):
         tier_workers = tiers[tier_val]
-        if not any(_worker_compatible(w, task, required_model) for w in tier_workers):
+        if not any(_worker_compatible(w, task, required_model, required_capabilities) for w in tier_workers):
             # No worker here can run this task at all — try the next tier.
             continue
 
-        free = [w for w in tier_workers if _worker_can_run(w, task, required_model)]
+        free = [w for w in tier_workers if _worker_can_run(w, task, required_model, required_capabilities)]
         if not free:
             # Capable workers exist in this tier but they're all busy.
             # Wait for them — do NOT fall through to a lower tier.

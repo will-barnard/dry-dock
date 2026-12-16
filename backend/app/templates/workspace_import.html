@@ -1,0 +1,88 @@
+{% extends "base.html" %}
+{% block title %}New workspace project — dry-dock{% endblock %}
+{% block content %}
+<nav class="text-sm text-slate-500 mb-4"><a href="/" class="hover:underline">Modules</a> / <a href="/engineer" class="hover:underline">Engineer</a> / New workspace project</nav>
+
+<h1 class="text-2xl font-semibold">New workspace project</h1>
+<p class="text-sm text-slate-600 mt-1 max-w-3xl">
+  A workspace project has no GitHub remote. Its repo lives in dry-dock; workers get the code from dry-dock,
+  each validated change becomes a <span class="font-semibold">candidate</span> you pull into proof, and approving it cuts
+  a <span class="font-semibold">version</span> in brew-bucket. Push to GitHub yourself when it's worth keeping.
+</p>
+
+{% if error %}
+<div class="mt-4 bg-rose-50 border border-rose-200 text-rose-800 rounded p-3 text-sm">{{ error }}</div>
+{% endif %}
+
+<section class="mt-6 bg-white border border-slate-200 rounded p-4">
+  <h2 class="text-lg font-semibold">From a site-press build</h2>
+  {% if not bucket_configured %}
+    <p class="text-sm text-slate-500 mt-2">brew-bucket isn't configured. Set <span class="font-mono">BREW_BUCKET_URL</span> and
+      <span class="font-mono">BREW_BUCKET_KEY</span> (read + write on <span class="font-mono">{{ artifacts_bucket }}</span> and scratch) as global env vars in Beachhead.</p>
+  {% elif bucket_error %}
+    <p class="text-sm text-amber-700 mt-2">{{ bucket_error }}</p>
+  {% elif not builds %}
+    <p class="text-sm text-slate-500 mt-2">No builds under <span class="font-mono">{{ artifacts_bucket }}/site-press/</span> yet.</p>
+  {% else %}
+  <div class="mt-3 divide-y divide-slate-100">
+    {% for b in builds %}
+    {% set m = b.manifest %}
+    <form method="post" action="/projects/import/bucket" class="py-3 grid grid-cols-1 md:grid-cols-12 gap-3 items-center">
+      <input type="hidden" name="prefix" value="{{ b.prefix }}">
+      <div class="md:col-span-5">
+        <div class="font-semibold">{{ b.slug }}</div>
+        <div class="text-xs text-slate-500 font-mono">{{ b.stamp }}{% if m and m.source %} · {{ m.source }}{% endif %}</div>
+        {% if m %}
+        <div class="text-xs text-slate-600 mt-1">
+          {{ m.pages|length }} pages
+          {% if m.scores %} · {{ m.scores.passed }}/{{ m.scores.sections }} sections pass{% endif %}
+          {% if m.placeholders %} · <span class="text-amber-700">{{ m.placeholders|length }} placeholder{{ '' if m.placeholders|length == 1 else 's' }}</span>{% endif %}
+          {% if m.coreVersion %} · core {{ m.coreVersion }}{% endif %}
+        </div>
+        {% elif b.manifest is none and 'manifest.json' in b.files %}
+        <div class="text-xs text-amber-700 mt-1">manifest unreadable</div>
+        {% else %}
+        <div class="text-xs text-slate-400 mt-1">older build (no manifest.json)</div>
+        {% endif %}
+      </div>
+      <input name="slug" value="{{ b.slug }}" class="md:col-span-3 border border-slate-300 rounded px-2 py-1 font-mono text-sm" placeholder="slug">
+      <input name="name" class="md:col-span-2 border border-slate-300 rounded px-2 py-1 text-sm" placeholder="name (optional)">
+      <button class="md:col-span-2 bg-slate-900 text-white text-sm px-3 py-1.5 rounded">Import</button>
+    </form>
+    {% endfor %}
+  </div>
+  {% endif %}
+</section>
+
+<section class="mt-4 grid grid-cols-1 md:grid-cols-2 gap-4">
+  <form method="post" action="/projects/import/upload" enctype="multipart/form-data" class="bg-white border border-slate-200 rounded p-4 space-y-3">
+    <h2 class="text-lg font-semibold">From a tarball</h2>
+    <p class="text-xs text-slate-500">A <span class="font-mono">.tar.gz</span> of a project folder (one top-level directory is fine). Up to {{ max_mb }} MB;
+      <span class="font-mono">node_modules</span>, <span class="font-mono">dist</span> and <span class="font-mono">.git</span> are dropped.</p>
+    <input type="file" name="file" accept=".gz,.tgz,.tar" required class="text-sm">
+    <div class="grid grid-cols-2 gap-2">
+      <input name="slug" class="border border-slate-300 rounded px-2 py-1 font-mono text-sm" placeholder="slug (default: folder name)">
+      <input name="name" class="border border-slate-300 rounded px-2 py-1 text-sm" placeholder="name (optional)">
+    </div>
+    <button class="bg-slate-900 text-white text-sm px-3 py-1.5 rounded">Upload and import</button>
+  </form>
+
+  <form method="post" action="/projects/import/starter" class="bg-white border border-slate-200 rounded p-4 space-y-3">
+    <h2 class="text-lg font-semibold">From a starter</h2>
+    <p class="text-xs text-slate-500">A small Beachhead-ready skeleton to build a v1 on. Local models do much better
+      extending a working app than starting from an empty repo.</p>
+    {% if starters %}
+    <select name="starter" class="border border-slate-300 rounded px-2 py-1 text-sm w-full">
+      {% for s in starters %}<option value="{{ s.name }}">{{ s.name }}{% if s.description %} — {{ s.description }}{% endif %}</option>{% endfor %}
+    </select>
+    <div class="grid grid-cols-2 gap-2">
+      <input name="slug" required class="border border-slate-300 rounded px-2 py-1 font-mono text-sm" placeholder="slug">
+      <input name="name" class="border border-slate-300 rounded px-2 py-1 text-sm" placeholder="name (optional)">
+    </div>
+    <button class="bg-slate-900 text-white text-sm px-3 py-1.5 rounded">Create</button>
+    {% else %}
+    <p class="text-sm text-slate-400 italic">No starters bundled (backend/starters/ is empty).</p>
+    {% endif %}
+  </form>
+</section>
+{% endblock %}

@@ -28,6 +28,8 @@ from app.orchestrator.lifecycle import (
     rerun_task as do_rerun_task,
 )
 from app.orchestrator.planner import materialize_plan
+from app.orchestrator import publish as publish_service
+from app.orchestrator.workspace import MergeConflict
 from app.orchestrator.pools import pool_for_kind
 from app.schemas import (
     ApprovalDecision,
@@ -190,6 +192,7 @@ async def decide_approval(
     if gate.status != ApprovalGateStatus.PENDING:
         raise HTTPException(409, "gate already decided")
 
+    new_version: int | None = None
     gate.status = ApprovalGateStatus.APPROVED if body.approve else ApprovalGateStatus.REJECTED
     gate.note = body.note
     gate.decided_at = datetime.now(timezone.utc)
@@ -206,7 +209,15 @@ async def decide_approval(
     elif gate.kind == ApprovalGateKind.PLAN and not body.approve:
         task.status = TaskStatus.REJECTED
     elif gate.kind == ApprovalGateKind.MERGE and body.approve:
-        # The actual merge is performed asynchronously by the merge service.
+        # GitHub projects: merging the PR stays the human's call on GitHub.
+        # Workspace projects: there is no PR, so approval IS the merge — into
+        # the local main, then published to brew-bucket as v<n>.
+        project = await session.get(Project, task.project_id)
+        if project is not None and project.is_workspace:
+            try:
+                new_version = await publish_service.approve_workspace_merge(session, project, task)
+            except (MergeConflict, RuntimeError) as exc:
+                raise HTTPException(409, str(exc))
         task.status = TaskStatus.SUCCEEDED
         await promote_ready_children(session, task)
     elif gate.kind == ApprovalGateKind.MERGE and not body.approve:
@@ -214,6 +225,8 @@ async def decide_approval(
 
     await session.commit()
     await session.refresh(gate)
+    if new_version is not None:
+        publish_service.spawn(publish_service.publish_version(task.project_id, new_version))
     await bus.publish(
         bus.task_topic(task_id),
         {"type": "approval", "gate_id": str(gate.id), "status": gate.status.value},

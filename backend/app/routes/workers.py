@@ -35,7 +35,12 @@ from app.models import (
 )
 from app.orchestrator.dispatcher import dispatcher
 from app.orchestrator.event_bus import bus
-from app.orchestrator.git_service import apply_patch_and_push, open_pull_request
+from app.orchestrator.git_service import (
+    ProtectedPathError,
+    apply_patch_and_push,
+    open_pull_request,
+)
+from app.orchestrator import publish as publish_service
 from app.orchestrator.lifecycle import promote_ready_children
 from app.orchestrator.planner import materialize_plan
 from app.orchestrator.chat import (
@@ -161,9 +166,41 @@ async def _persist_event(run_id: uuid.UUID, kind: str, stream: str, body: str) -
             session.add(Event(run_id=run_id, kind=kind, stream=stream, body=body))
 
 
+async def _ensure_validate_child(session, project: Project, task: Task) -> bool:
+    """Workspace projects validate every code/refactor change, not only the
+    ones a planner remembered to chain a validate task after. Creates a
+    PENDING validate child (promoted to QUEUED on the task's branch by the
+    gate logic below) unless one already exists. Returns True if the task
+    will be validated."""
+    if not (project.validate_commands or []):
+        return False
+    if task.kind not in (TaskKind.CODE, TaskKind.REFACTOR):
+        return False
+    existing = await session.execute(
+        select(Task.id).where(Task.parent_task_id == task.id, Task.kind == TaskKind.VALIDATE).limit(1)
+    )
+    if existing.first() is None:
+        session.add(Task(
+            project_id=project.id,
+            parent_task_id=task.id,
+            kind=TaskKind.VALIDATE,
+            title=f"validate: {task.title}"[:500],
+            prompt="Run the project's validate commands against this branch.",
+            status=TaskStatus.PENDING,
+            required_pool="validator",
+            branch_name=task.branch_name,
+            payload={"auto_chained": True},
+        ))
+        await session.flush()
+    return True
+
+
 async def _handle_result(
     msg: ResultMsg, live: LiveWorker
 ) -> None:
+    # Work to start once the transaction has committed (publishing reads the
+    # rows this transaction writes).
+    after_commit: list = []
     async with SessionLocal() as session:
         async with session.begin():
             task = await session.get(Task, msg.task_id)
@@ -198,11 +235,23 @@ async def _handle_result(
                             project, task, patch_art.content
                         )
                         task.branch_name = branch
+                        if project.is_workspace:
+                            # No PR. The branch becomes a candidate in
+                            # brew-bucket once it validates (or right away
+                            # when the project has nothing to validate with).
+                            will_validate = await _ensure_validate_child(session, project, task)
+                            task.payload = {
+                                **(task.payload or {}),
+                                "candidate": {"status": "validating" if will_validate else "pending", "branch": branch},
+                            }
+                            if not will_validate:
+                                tid = task.id
+                                after_commit.append(lambda: publish_service.publish_candidate(tid, validated=False))
                         # Only open a new PR when we just created the branch.
                         # Chained tasks push onto the same branch as their
                         # parent and share its PR — pushing more commits will
                         # update the existing PR automatically on GitHub.
-                        if is_new_branch:
+                        elif is_new_branch:
                             pr_url = await open_pull_request(
                                 project, task, branch,
                                 body=(
@@ -233,6 +282,12 @@ async def _handle_result(
                                 }
                     except Exception as exc:
                         log.exception("result.patch_apply_failed", task=str(task.id))
+                        if isinstance(exc, ProtectedPathError):
+                            # Tell the retry why, or it makes the same edit again.
+                            task.prompt = (task.prompt or "") + (
+                                "\n\n## Previous attempt was rejected\n"
+                                f"{exc}\n"
+                            )
                         run.error = f"patch apply failed: {exc}"
                         run.status = TaskStatus.FAILED
                         task.status = TaskStatus.FAILED
@@ -250,7 +305,15 @@ async def _handle_result(
                         )
                         session.add(gate)
                         task.status = TaskStatus.AWAITING_APPROVAL
-                    elif task.branch_name and not project.auto_approve_merges and not project.direct_push:
+                    elif (
+                        task.branch_name and not project.direct_push
+                        # Workspace approval is the merge itself (no PR to
+                        # leave open), so a workspace project always gates.
+                        and (not project.auto_approve_merges or project.is_workspace)
+                        # A workspace validator has nothing to merge: its pass
+                        # publishes the parent's candidate (below) instead.
+                        and not (project.is_workspace and task.kind == TaskKind.VALIDATE)
+                    ):
                         gate = ApprovalGate(
                             task_id=task.id,
                             kind=ApprovalGateKind.MERGE,
@@ -272,6 +335,15 @@ async def _handle_result(
                         await promote_ready_children(
                             session, task, parent_branch=task.branch_name or None
                         )
+
+                    if project.is_workspace and task.kind == TaskKind.VALIDATE and task.branch_name:
+                        # The branch validated: publish it as a candidate on
+                        # the task that owns the MERGE gate (the parent whose
+                        # branch this is), so the gate page shows it.
+                        parent = await session.get(Task, task.parent_task_id) if task.parent_task_id else None
+                        owner = parent if parent is not None and parent.branch_name == task.branch_name else task
+                        oid = owner.id
+                        after_commit.append(lambda: publish_service.publish_candidate(oid, validated=True))
 
             if not msg.success:
                 task.status = (
@@ -299,6 +371,11 @@ async def _handle_result(
                             "Fix the issues above. The contract has not changed."
                         )
                         parent.prompt = (parent.prompt or "") + failure_block
+                        if project.is_workspace:
+                            parent.payload = {
+                                **(parent.payload or {}),
+                                "candidate": {"status": "failed_validation", "branch": parent.branch_name},
+                            }
                         parent.attempt += 1
                         parent.status = TaskStatus.QUEUED
                         parent.result = None
@@ -310,6 +387,8 @@ async def _handle_result(
                             parent_attempt=parent.attempt,
                         )
 
+    for start in after_commit:
+        publish_service.spawn(start())
     live.current_task_id = None
     await bus.publish(
         bus.task_topic(msg.task_id),

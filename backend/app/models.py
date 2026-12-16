@@ -106,9 +106,27 @@ class Project(Base):
     id: Mapped[uuid.UUID] = mapped_column(PGUUID(as_uuid=True), primary_key=True, default=_uuid)
     slug: Mapped[str] = mapped_column(String(64), unique=True, index=True)
     name: Mapped[str] = mapped_column(String(255))
-    github_owner: Mapped[str] = mapped_column(String(255))
-    github_repo: Mapped[str] = mapped_column(String(255))
+    # "github": the repo lives on GitHub; workers clone it from there and the
+    # orchestrator pushes agent/<task> and opens a PR.
+    # "workspace": no remote. The repo lives only in the dry-dock-repos volume;
+    # workers clone a git bundle the orchestrator serves, candidates and
+    # versions are published to brew-bucket. See docs/specs/workspace-projects.md.
+    source: Mapped[str] = mapped_column(String(16), default="github", server_default="github")
+    github_owner: Mapped[str | None] = mapped_column(String(255), nullable=True)
+    github_repo: Mapped[str | None] = mapped_column(String(255), nullable=True)
     default_branch: Mapped[str] = mapped_column(String(255), default="main")
+    # Where a workspace project came from: {kind: site-press|tarball|starter,
+    # bucket_key, job_id, core_version, source_url, manifest_key}.
+    origin: Mapped[dict] = mapped_column(JSON, default=dict)
+    # Path prefixes no patch may touch (e.g. "core/" — site-press's vendored
+    # CMS). Enforced in git_service before a patch is committed.
+    protected_paths: Mapped[list] = mapped_column(JSON, default=list)
+    # Bumped each time a workspace project's MERGE gate is approved; the
+    # number in artifacts/dry-dock/<slug>/v<n>.tar.gz.
+    version: Mapped[int] = mapped_column(Integer, default=0, server_default="0")
+    # One entry per approved version: {version, sha, task_id, status
+    # (publishing|published|local|publish_failed), key, bundle_key, error, at}.
+    releases: Mapped[list] = mapped_column(JSON, default=list)
     auto_approve_plans: Mapped[bool] = mapped_column(Boolean, default=False)
     auto_approve_merges: Mapped[bool] = mapped_column(Boolean, default=False)
     direct_push: Mapped[bool] = mapped_column(Boolean, default=False)
@@ -119,6 +137,10 @@ class Project(Base):
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), server_default=func.now())
 
     tasks: Mapped[list["Task"]] = relationship(back_populates="project", cascade="all, delete-orphan")
+
+    @property
+    def is_workspace(self) -> bool:
+        return self.source == "workspace"
 
 
 class Task(Base):

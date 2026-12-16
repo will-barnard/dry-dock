@@ -39,6 +39,13 @@ services:
       DRYDOCK_HOST_AGENT_URL: ${DRYDOCK_HOST_AGENT_URL:-http://host.docker.internal:8088}
       DRYDOCK_HOST_AGENT_TOKEN: ${DRYDOCK_HOST_AGENT_TOKEN:-}
       REMOTE_MACHINES_JSON: ${REMOTE_MACHINES_JSON:-[]}
+      # Workspace projects: site-press imports + candidate/version publishing.
+      # Key needs read + write on the artifacts and scratch buckets.
+      BREW_BUCKET_URL: ${BREW_BUCKET_URL:-}
+      BREW_BUCKET_KEY: ${BREW_BUCKET_KEY:-}
+      BREW_BUCKET_ARTIFACTS: ${BREW_BUCKET_ARTIFACTS:-artifacts}
+      BREW_BUCKET_SCRATCH: ${BREW_BUCKET_SCRATCH:-scratch}
+      WORKSPACE_IMPORT_MAX_MB: ${WORKSPACE_IMPORT_MAX_MB:-500}
       DEFAULT_CODE_MODEL: qwen2.5-coder:32b
       DEFAULT_PLANNER_MODEL: qwen2.5-coder:32b
       # Operator web search (Phase 1). Off by default — set
@@ -99,6 +106,28 @@ services:
       timeout: 5s
       retries: 3
       start_period: 30s
+    networks:
+      - internal
+
+  # Nightly pg_dump + workspace-repo bundles to brew-bucket's backups bucket.
+  # Idles harmlessly when BREW_BUCKET_URL / BREW_BUCKET_BACKUP_KEY are unset.
+  backup:
+    build:
+      context: ./backup
+      dockerfile: Dockerfile
+    restart: unless-stopped
+    environment:
+      DB_PASSWORD: ${DB_PASSWORD}
+      BREW_BUCKET_URL: ${BREW_BUCKET_URL:-}
+      # A separate key, write-only and restricted to the backups bucket.
+      BREW_BUCKET_KEY: ${BREW_BUCKET_BACKUP_KEY:-}
+      BREW_BUCKET_BACKUPS: ${BREW_BUCKET_BACKUPS:-backups}
+      BACKUP_INTERVAL_SECONDS: ${BACKUP_INTERVAL_SECONDS:-86400}
+    volumes:
+      - repos_data:/repos:ro
+    depends_on:
+      postgres:
+        condition: service_healthy
     networks:
       - internal
 
